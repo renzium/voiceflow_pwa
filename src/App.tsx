@@ -35,7 +35,7 @@ export default function App() {
           <span
             className={`rounded-full px-2.5 py-1 text-xs font-bold ${demo ? "bg-slate-100 text-muted" : "bg-primary-soft text-primary"}`}
           >
-            {demo ? "Demo" : "Claude"}
+            {demo ? "Demo" : "AI"}
           </span>
           <button onClick={vf.reset} aria-label="Start over" className="p-1 text-muted hover:text-ink">
             <ResetIcon className="h-5 w-5" />

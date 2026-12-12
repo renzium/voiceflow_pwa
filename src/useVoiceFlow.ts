@@ -18,7 +18,7 @@ const nextId = (prefix: string) => `${prefix}_${Date.now()}_${seq++}`;
 
 /**
  * Web version of the voice loop: browser speech recognition -> assistant
- * (Claude or demo) -> browser text-to-speech. State transitions all go through
+ * (AI model or demo) -> browser text-to-speech. State transitions all go through
  * the same `voiceReducer` the mobile app uses.
  */
 export function useVoiceFlow() {

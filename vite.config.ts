@@ -54,7 +54,7 @@ export default defineConfig(({ mode }) => {
           id: "/",
           name: "VoiceFlow",
           short_name: "VoiceFlow",
-          description: "Hands-free list assistant. Talk or type, and Claude keeps your list.",
+          description: "Hands-free list assistant. Talk or type, and AI keeps your list.",
           start_url: "/",
           scope: "/",
           display: "standalone",

@@ -12,7 +12,7 @@ export interface Assistant {
   converse(req: ConverseRequest): Promise<ConverseResponse>;
 }
 
-/** Talks to the VoiceFlow backend, which calls Claude. */
+/** Talks to the VoiceFlow backend, which calls the AI model. */
 export class HttpAssistant implements Assistant {
   readonly mode = "claude" as const;
 
