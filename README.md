@@ -2,6 +2,8 @@
 
 **A hands-free list assistant that installs to your phone or computer like a native app. Talk or type, and an AI model keeps your list.**
 
+**Live:** https://voiceflowpwa.vercel.app
+
 This is the installable web (PWA) version of [VoiceFlow](https://github.com/renzium/voiceflow), the React Native app. It shares the same state machine and API contract, and runs on Vercel with a serverless function in front of the AI model: Groq or Google Gemini on their free tiers, or Claude.
 
 Say *"add eggs, bread and coffee"*, *"take the bread off"* or *"what's on my list?"*. The browser turns your speech into text, the model works out what you meant and returns structured list changes, and the reply is spoken back.
