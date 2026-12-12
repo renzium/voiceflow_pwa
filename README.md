@@ -1,0 +1,62 @@
+# VoiceFlow (web app)
+
+**A hands-free list assistant that installs to your phone or computer like a native app. Talk or type, and Claude keeps your list.**
+
+This is the installable web (PWA) version of [VoiceFlow](https://github.com/renzium/voiceflow), the React Native app. It shares the same state machine and API contract, and runs on Vercel with a serverless function in front of Claude.
+
+Say *"add eggs, bread and coffee"*, *"take the bread off"* or *"what's on my list?"*. The browser turns your speech into text, Claude works out what you meant and returns structured list changes, and the reply is spoken back.
+
+## Highlights
+
+- **Installable:** works offline for the app shell (service worker via `vite-plugin-pwa`). There's an Install button on Chrome, Edge and Android, and Add to Home Screen steps on iPhone.
+- **Voice in and out:** the Web Speech API for listening (Chrome, Edge, Safari) and `speechSynthesis` for replies. Every browser also gets a text box.
+- **Structured AI output:** Claude answers against a strict schema (`reply`, `type`, `operations[]`), so the app never parses free text to change the list.
+- **Clarification flow:** when a request is ambiguous ("remove it"), the assistant asks instead of guessing.
+- **Typed state machine:** the voice loop (`Idle → Listening → Thinking → Speaking`) is a pure, unit-tested reducer.
+- **The key stays on the server:** the browser only calls `/api/converse`. The function validates input with Zod, caps the payload size and rate-limits each address.
+
+## How it fits together
+
+```
+Browser (React + Vite PWA)                 Vercel function                 Claude API
+ speech → useVoiceFlow + voiceReducer ──►  api/converse.ts  ──────────►  structured output
+          ◄── reply + list operations ──   Zod · rate limit · key
+```
+
+| Path | What it is |
+| --- | --- |
+| `src/` | The React app: UI, speech, install prompt |
+| `src/shared/` | State machine, API contract and client, shared with the native app |
+| `api/converse.ts` | The serverless function that calls Claude |
+| `tests/` | API tests (validation, rate limit, Claude client with a fake) |
+
+## Run it locally
+
+```bash
+npm install
+cp .env.example .env.local     # then paste your Anthropic API key into .env.local
+npm run dev                    # http://localhost:5173
+```
+
+`npm run dev` also serves `/api/converse`, so it behaves like the deployed site. Without a key, the app shows "the assistant isn't set up yet". To try it with no key at all, set `VITE_API_URL=demo` in `.env.local` for the offline demo assistant.
+
+```bash
+npm test          # state machine + API tests
+npm run build     # type-check and production build
+```
+
+## Deploy to Vercel
+
+1. In Vercel, **Add New → Project** and import this repository. Vercel detects Vite; keep the defaults.
+2. Before deploying (or afterwards, then redeploy), open **Settings → Environment Variables** and add:
+   - **Key:** `ANTHROPIC_API_KEY`
+   - **Value:** your key from [console.anthropic.com](https://console.anthropic.com)
+   - **Environments:** Production and Preview
+   - Mark it **Sensitive**.
+3. Deploy. Open `https://<your-project>.vercel.app/api/converse` in a browser: `"configured": true` means the key is in place.
+
+Set a monthly spend limit in the Anthropic Console as well. The rate limit is per server instance, and anyone who finds the site can use it.
+
+## Built with
+
+React 19, TypeScript, Vite, Tailwind CSS, vite-plugin-pwa, Zod and the Anthropic TypeScript SDK. Built with Claude Code; I planned, reviewed and tested the changes.

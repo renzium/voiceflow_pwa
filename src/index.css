@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+/* Same palette as the mobile app (src/theme/index.ts). */
+@theme {
+  --color-bg: #f6f7fb;
+  --color-surface: #ffffff;
+  --color-line: #e6e8ef;
+  --color-ink: #0f172a;
+  --color-muted: #64748b;
+  --color-primary: #4f46e5;
+  --color-primary-soft: #eef2ff;
+  --color-listening: #e11d48;
+  --color-speaking: #0d9488;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+.safe-bottom {
+  padding-bottom: max(env(safe-area-inset-bottom), 0.75rem);
+}
+
+@keyframes pulse-ring {
+  from { transform: scale(1); opacity: 0.35; }
+  to { transform: scale(1.5); opacity: 0; }
+}
+.pulse-ring {
+  animation: pulse-ring 1.4s ease-out infinite;
+}

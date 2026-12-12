@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dev-dist/
+.vercel/
+*.tsbuildinfo
+.DS_Store
+# Secrets: put ANTHROPIC_API_KEY in .env.local (never committed) or in Vercel's settings.
+.env
+.env.*
+!.env.example
