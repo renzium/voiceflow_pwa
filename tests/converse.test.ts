@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type Anthropic from "@anthropic-ai/sdk";
-import { ClaudeAssistant, MODEL, buildMessages, handle } from "../api/converse.ts";
+import { ClaudeAssistant, MODEL, buildMessages, checkDailyLimits, handle } from "../api/converse.ts";
 
 test("buildMessages drops leading assistant turns and appends the current turn", () => {
   const msgs = buildMessages({
@@ -38,7 +38,9 @@ test("ClaudeAssistant returns parsed structured output", async () => {
   const res = await new ClaudeAssistant(client).converse({ history: [], utterance: "milk", list: [] });
   assert.deepEqual(res, out);
   assert.equal(seen[0].model, MODEL);
-  assert.equal(seen[0].fallbacks, "default");
+  assert.equal(seen[0].model, "claude-haiku-5-5");
+  // Haiku has no server-side fallback, so none is requested.
+  assert.equal(seen[0].fallbacks, undefined);
 });
 
 test("ClaudeAssistant degrades gracefully on refusal", async () => {
@@ -68,6 +70,42 @@ test("handle returns the assistant's reply", async () => {
 test("handle rate-limits one address", async () => {
   const fake = () => ({ converse: async () => ({ type: "answer" as const, reply: "ok", operations: [] }) });
   let last = 200;
-  for (let i = 0; i < 21; i++) last = (await handle(post({ history: [], utterance: "hi", list: [] }, "10.0.0.3"), fake)).status;
+  for (let i = 0; i < 11; i++) last = (await handle(post({ history: [], utterance: "hi", list: [] }, "10.0.0.3"), fake)).status;
   assert.equal(last, 429);
+});
+
+function memoryStore() {
+  const m = new Map<string, number>();
+  return { shared: false, incr: async (k: string) => (m.set(k, (m.get(k) ?? 0) + 1), m.get(k)!) };
+}
+
+test("daily limit per person", async () => {
+  const store = memoryStore();
+  const limits = { perUser: 2, total: 100 };
+  assert.equal(await checkDailyLimits("5.5.5.5", limits, store), null);
+  assert.equal(await checkDailyLimits("5.5.5.5", limits, store), null);
+  const third = await checkDailyLimits("5.5.5.5", limits, store);
+  assert.equal(third?.status, 429);
+  assert.match((await third!.json()).error.message, /today's 2 requests/);
+  // Someone else still gets through.
+  assert.equal(await checkDailyLimits("6.6.6.6", limits, store), null);
+});
+
+test("daily limit for the whole site", async () => {
+  const store = memoryStore();
+  const limits = { perUser: 100, total: 2 };
+  await checkDailyLimits("1.1.1.1", limits, store);
+  await checkDailyLimits("2.2.2.2", limits, store);
+  const res = await checkDailyLimits("3.3.3.3", limits, store);
+  assert.equal(res?.status, 429);
+  assert.match((await res!.json()).error.message, /limit for today/);
+});
+
+test("rejected requests don't use up the daily limit", async () => {
+  const store = memoryStore();
+  const fake = () => ({ converse: async () => ({ type: "answer" as const, reply: "ok", operations: [] }) });
+  const bad = await handle(post({ history: [], utterance: "", list: [] }, "10.0.0.9"), fake, { perUser: 1, total: 1 }, store);
+  assert.equal(bad.status, 400);
+  const good = await handle(post({ history: [], utterance: "add tea", list: [] }, "10.0.0.9"), fake, { perUser: 1, total: 1 }, store);
+  assert.equal(good.status, 200);
 });

@@ -48,14 +48,21 @@ npm run build     # type-check and production build
 ## Deploy to Vercel
 
 1. In Vercel, **Add New → Project** and import this repository. Vercel detects Vite; keep the defaults.
-2. Before deploying (or afterwards, then redeploy), open **Settings → Environment Variables** and add:
-   - **Key:** `ANTHROPIC_API_KEY`
-   - **Value:** your key from [console.anthropic.com](https://console.anthropic.com)
-   - **Environments:** Production and Preview
-   - Mark it **Sensitive**.
-3. Deploy. Open `https://<your-project>.vercel.app/api/converse` in a browser: `"configured": true` means the key is in place.
+2. Open **Settings → Environment Variables** and add `ANTHROPIC_API_KEY` (from [platform.claude.com](https://platform.claude.com) → API keys). Tick Production and Preview, mark it **Sensitive**, then redeploy.
+3. Open `https://<your-project>.vercel.app/api/converse`. `"configured": true` means the key is in place; the page also shows the model and limits in use.
 
-Set a monthly spend limit in the Anthropic Console as well. The rate limit is per server instance, and anyone who finds the site can use it.
+### Keeping costs down
+
+| Setting (environment variable) | Default | What it does |
+| --- | --- | --- |
+| `DAILY_LIMIT_PER_USER` | `30` | Requests one person (address) can make per day |
+| `DAILY_LIMIT_TOTAL` | `300` | Requests the whole site can make per day |
+| `CLAUDE_MODEL` | `claude-haiku-5-5` | The cheapest current model, plenty for a list assistant |
+| *(built in)* | 10 a minute | Burst limit per address |
+
+- **Share the daily counts across servers (recommended):** in Vercel, open **Storage → Create → Upstash Redis** (free plan) and connect it to the project. It adds `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_*`), which the function picks up. Without it, each server instance counts separately, so the real daily totals can be a little higher.
+- **Hard cap:** in the [Claude Console](https://platform.claude.com), give this app its own workspace and set a monthly spend limit on it. Requests stop when it's reached, whatever the code does.
+- Addresses are hashed before they're counted.
 
 ## Built with
 

@@ -10,8 +10,8 @@ import { z } from "zod";
 import type { ConverseError, ConverseRequest, ConverseResponse } from "../src/shared/contract.ts";
 
 export const LIMITS = {
-  maxHistoryTurns: 20,
-  maxUtteranceChars: 1000,
+  maxHistoryTurns: 12,
+  maxUtteranceChars: 500,
   maxListItems: 100,
   maxItemChars: 120,
 } as const;
@@ -22,7 +22,9 @@ export interface Assistant {
   converse(req: ConverseRequest): Promise<ConverseResponse>;
 }
 
-export const MODEL = "claude-opus-5-5";
+// Haiku 5.5 is the cheapest current model and plenty for managing a list (about 40x cheaper
+// than Opus 5.5). Set CLAUDE_MODEL in Vercel to switch, e.g. "claude-sonnet-5-5".
+export const MODEL = process.env.CLAUDE_MODEL?.trim() || "claude-haiku-5-5";
 
 /** Schema Claude must answer with (enforced by structured outputs). */
 export const ReplySchema = z.object({
@@ -76,14 +78,15 @@ export class ClaudeAssistant implements Assistant {
   constructor(private client: Anthropic = new Anthropic()) {}
 
   async converse(req: ConverseRequest): Promise<ConverseResponse> {
+    // Haiku has no server-side fallback; the larger models can retry a safety decline on one.
+    const fallback = MODEL.startsWith("claude-haiku") ? {} : { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const };
     const response = await this.client.beta.messages.parse({
       model: MODEL,
-      max_tokens: 16000,
-      // Conversational turns: low effort keeps latency down for voice.
+      // Replies are one or two sentences; this caps the worst case (thinking counts toward it).
+      max_tokens: 4000,
+      // Conversational turns: low effort keeps latency and cost down for voice.
       output_config: { effort: "low", format: betaZodOutputFormat(ReplySchema) },
-      // On a safety decline, let the API retry on its recommended fallback model.
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
+      ...fallback,
       system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
       messages: buildMessages(req),
     });
@@ -147,14 +150,100 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const fail = (status: number, code: ConverseError["error"]["code"], message: string) => json({ error: { code, message } } satisfies ConverseError, status);
 
-// Per warm instance. Keeps one visitor from burning through the API budget; also set a
-// monthly spend limit in the Anthropic Console, since serverless instances don't share memory.
-const limiter = new RateLimiter(20, 60_000);
+// ---------- Limits, so visitors can't use up the API budget ----------
+//
+// 1. Burst: at most 10 requests a minute from one address (per server instance).
+// 2. Daily, per person: DAILY_LIMIT_PER_USER requests a day from one address (default 30).
+// 3. Daily, everyone together: DAILY_LIMIT_TOTAL requests a day for the whole site (default 300).
+// Daily counts are shared across Vercel's server instances when an Upstash Redis store is
+// connected (free tier is enough); otherwise each instance counts on its own.
+// The hard stop is still the spend limit you set in the Anthropic Console.
+
+const limiter = new RateLimiter(10, 60_000);
+const intEnv = (name: string, fallback: number) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+};
+
+interface Counter {
+  readonly shared: boolean;
+  /** Adds one to `key` and returns the new count. The key expires after `ttlSeconds`. */
+  incr(key: string, ttlSeconds: number): Promise<number>;
+}
+
+class MemoryCounter implements Counter {
+  readonly shared = false;
+  private counts = new Map<string, { n: number; expires: number }>();
+  async incr(key: string, ttlSeconds: number) {
+    const now = Date.now();
+    const hit = this.counts.get(key);
+    const entry = hit && hit.expires > now ? hit : { n: 0, expires: now + ttlSeconds * 1000 };
+    entry.n += 1;
+    this.counts.set(key, entry);
+    if (this.counts.size > 20_000) for (const [k, v] of this.counts) if (v.expires <= now) this.counts.delete(k);
+    return entry.n;
+  }
+}
+
+/** Upstash Redis over its REST API (no extra package). */
+class UpstashCounter implements Counter {
+  readonly shared = true;
+  constructor(private url: string, private token: string) {}
+  async incr(key: string, ttlSeconds: number) {
+    const res = await fetch(`${this.url.replace(/\/$/, "")}/pipeline`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+      body: JSON.stringify([["INCR", key], ["EXPIRE", key, String(ttlSeconds)]]),
+    });
+    if (!res.ok) throw new Error(`Upstash ${res.status}`);
+    const [first] = (await res.json()) as { result?: number; error?: string }[];
+    if (typeof first?.result !== "number") throw new Error(first?.error ?? "Upstash: unexpected reply");
+    return first.result;
+  }
+}
+
+const memoryCounter = new MemoryCounter();
+function counter(): Counter {
+  const url = process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN;
+  return url && token ? new UpstashCounter(url, token) : memoryCounter;
+}
+
+/** Addresses are hashed before they're stored. */
+async function hashIp(ip: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`voiceflow:${ip}`));
+  return Buffer.from(digest).toString("base64url").slice(0, 22);
+}
+
+export type Limits = { perUser: number; total: number };
+export const dailyLimits = (): Limits => ({ perUser: intEnv("DAILY_LIMIT_PER_USER", 30), total: intEnv("DAILY_LIMIT_TOTAL", 300) });
+
+/** Counts this request against today's limits. Returns an error response when a limit is reached. */
+export async function checkDailyLimits(ip: string, limits = dailyLimits(), store: Counter = counter()): Promise<Response | null> {
+  const day = new Date().toISOString().slice(0, 10);
+  const ttl = 2 * 86_400;
+  let mine: number, all: number;
+  try {
+    [mine, all] = await Promise.all([store.incr(`vf:${day}:u:${await hashIp(ip)}`, ttl), store.incr(`vf:${day}:all`, ttl)]);
+  } catch (err) {
+    // If the shared store is down, keep limiting with this instance's own counts.
+    console.error("[limits] shared counter failed, using per-instance counts:", err);
+    if (store === memoryCounter) throw err;
+    return checkDailyLimits(ip, limits, memoryCounter);
+  }
+  if (mine > limits.perUser) {
+    return fail(429, "RATE_LIMITED", `You've used today's ${limits.perUser} requests. It resets tomorrow.`);
+  }
+  if (all > limits.total) {
+    return fail(429, "RATE_LIMITED", "VoiceFlow has reached its limit for today. Please try again tomorrow.");
+  }
+  return null;
+}
 const defaultMake = () => new ClaudeAssistant();
 let cached: Assistant | null = null;
 
 /** Exported for tests: the whole request → response path with an injectable assistant. */
-export async function handle(request: Request, make: () => Assistant = defaultMake): Promise<Response> {
+export async function handle(request: Request, make: () => Assistant = defaultMake, limits = dailyLimits(), store: Counter = counter()): Promise<Response> {
   const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
   if (!limiter.allow(ip)) return fail(429, "RATE_LIMITED", "Too many requests. Please slow down.");
   if (make === defaultMake && !process.env.ANTHROPIC_API_KEY) {
@@ -170,6 +259,10 @@ export async function handle(request: Request, make: () => Assistant = defaultMa
   }
   const parsed = ConverseRequestSchema.safeParse(raw);
   if (!parsed.success) return fail(400, "BAD_REQUEST", parsed.error.issues[0]?.message ?? "Invalid request");
+
+  // Only well-formed requests count toward the daily limits.
+  const limited = await checkDailyLimits(ip, limits, store);
+  if (limited) return limited;
 
   try {
     const assistant = make === defaultMake ? (cached ??= make()) : make();
@@ -193,6 +286,7 @@ export function POST(request: Request) {
   return handle(request);
 }
 
+/** Health check: is the key set, which model, and which limits apply (no secrets). */
 export function GET() {
-  return json({ ok: true, configured: !!process.env.ANTHROPIC_API_KEY });
+  return json({ ok: true, configured: !!process.env.ANTHROPIC_API_KEY, model: MODEL, dailyLimits: dailyLimits(), sharedLimits: counter().shared });
 }
