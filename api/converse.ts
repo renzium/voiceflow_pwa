@@ -1,6 +1,11 @@
 // Vercel serverless function: POST /api/converse.
-// The browser sends what the user said plus their list; this calls Claude with the
-// ANTHROPIC_API_KEY that lives only in Vercel's environment variables, never in the browser.
+// The browser sends what the user said plus their list; this asks an AI model what to change.
+// The model is chosen by which key is set in Vercel's environment variables (never sent to the browser):
+//   GROQ_API_KEY      -> Groq (free tier, no card)
+//   GEMINI_API_KEY    -> Google Gemini (free tier)
+//   ANTHROPIC_API_KEY -> Claude (paid per use)
+// AI_PROVIDER ("groq" | "gemini" | "claude") picks one when several keys are set; AI_MODEL overrides
+// the model for Groq/Gemini, CLAUDE_MODEL for Claude.
 //
 // Self-contained on purpose (imports only npm packages and erased types), so Vercel can run it
 // without bundling anything from src/.
@@ -98,6 +103,96 @@ export class ClaudeAssistant implements Assistant {
   }
 }
 
+// ---------- Free providers: Groq and Gemini (both speak the OpenAI-style chat API) ----------
+
+export type ProviderName = "groq" | "gemini" | "claude";
+
+const PRESETS = {
+  // Check the model lists in each console; free models change often. Override with AI_MODEL.
+  groq: { baseUrl: "https://api.groq.com/openai/v1", keyVar: "GROQ_API_KEY", model: "qwen/qwen3.8-27b" },
+  gemini: { baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", keyVar: "GEMINI_API_KEY", model: "gemini-flash-latest" },
+} as const;
+
+/** Which provider this deployment uses, or null when no key is set. */
+export function activeProvider(env: Record<string, string | undefined> = process.env): ProviderName | null {
+  const chosen = env.AI_PROVIDER?.trim().toLowerCase();
+  if (chosen === "groq" || chosen === "gemini" || chosen === "claude") return chosen;
+  if (env.GROQ_API_KEY) return "groq";
+  if (env.GEMINI_API_KEY) return "gemini";
+  if (env.ANTHROPIC_API_KEY) return "claude";
+  return null;
+}
+
+export const modelFor = (p: ProviderName, env: Record<string, string | undefined> = process.env) =>
+  p === "claude" ? MODEL : env.AI_MODEL?.trim() || PRESETS[p].model;
+
+/** These models have no structured-output guarantee, so the shape is spelled out and then checked. */
+const JSON_INSTRUCTIONS = `
+
+Respond with only a JSON object and nothing else, in exactly this shape:
+{"type": "answer" or "clarification", "reply": "what to say aloud", "operations": [{"action": "add" or "remove" or "clear", "item": "text"}]}`;
+
+export class ProviderError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+/** Pulls the JSON object out of a reply (skipping any <think> section) and checks its shape. */
+export function parseReply(text: string): ConverseResponse | null {
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end <= start) return null;
+  try {
+    const parsed = ReplySchema.safeParse(JSON.parse(cleaned.slice(start, end + 1)));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export class OpenAICompatAssistant implements Assistant {
+  constructor(
+    private baseUrl: string,
+    private apiKey: string,
+    private model: string,
+    private fetchImpl: typeof fetch = fetch,
+  ) {}
+
+  async converse(req: ConverseRequest): Promise<ConverseResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: this.model,
+        messages: [{ role: "system", content: SYSTEM_PROMPT + JSON_INSTRUCTIONS }, ...buildMessages(req)],
+        response_format: { type: "json_object" },
+        temperature: 0.2,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new ProviderError(res.status, `${res.status} ${detail.slice(0, 300)}`);
+    }
+    const body = (await res.json()) as { choices?: { message?: { content?: string | null } }[] };
+    return parseReply(body.choices?.[0]?.message?.content ?? "") ?? FALLBACK_REPLY;
+  }
+}
+
+function makeAssistant(env: Record<string, string | undefined> = process.env): Assistant {
+  const p = activeProvider(env);
+  if (p === "claude") return new ClaudeAssistant();
+  if (p === "groq" || p === "gemini") return new OpenAICompatAssistant(PRESETS[p].baseUrl, env[PRESETS[p].keyVar] ?? "", modelFor(p, env));
+  throw new Error("No AI provider configured");
+}
+
+const providerReady = () => {
+  const p = activeProvider();
+  return !!p && !!process.env[p === "claude" ? "ANTHROPIC_API_KEY" : PRESETS[p].keyVar];
+};
+
 // ---------- Request handling ----------
 
 /**
@@ -157,7 +252,8 @@ const fail = (status: number, code: ConverseError["error"]["code"], message: str
 // 3. Daily, everyone together: DAILY_LIMIT_TOTAL requests a day for the whole site (default 300).
 // Daily counts are shared across Vercel's server instances when an Upstash Redis store is
 // connected (free tier is enough); otherwise each instance counts on its own.
-// The hard stop is still the spend limit you set in the Anthropic Console.
+// Free tiers also stop on their own when their daily quota runs out (requests fail, nothing is charged).
+// With Claude, the hard stop is the spend limit you set in the Claude Console.
 
 const limiter = new RateLimiter(10, 60_000);
 const intEnv = (name: string, fallback: number) => {
@@ -239,15 +335,15 @@ export async function checkDailyLimits(ip: string, limits = dailyLimits(), store
   }
   return null;
 }
-const defaultMake = () => new ClaudeAssistant();
+const defaultMake = () => makeAssistant();
 let cached: Assistant | null = null;
 
 /** Exported for tests: the whole request → response path with an injectable assistant. */
 export async function handle(request: Request, make: () => Assistant = defaultMake, limits = dailyLimits(), store: Counter = counter()): Promise<Response> {
   const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
   if (!limiter.allow(ip)) return fail(429, "RATE_LIMITED", "Too many requests. Please slow down.");
-  if (make === defaultMake && !process.env.ANTHROPIC_API_KEY) {
-    return fail(503, "UPSTREAM", "The assistant isn't set up yet (missing ANTHROPIC_API_KEY on the server).");
+  if (make === defaultMake && !providerReady()) {
+    return fail(503, "UPSTREAM", "The assistant isn't set up yet (add GROQ_API_KEY or GEMINI_API_KEY on the server).");
   }
   if (Number(request.headers.get("content-length") ?? 0) > 64 * 1024) return fail(413, "BAD_REQUEST", "Request too large");
 
@@ -268,6 +364,12 @@ export async function handle(request: Request, make: () => Assistant = defaultMa
     const assistant = make === defaultMake ? (cached ??= make()) : make();
     return json(await assistant.converse(parsed.data));
   } catch (err) {
+    if (err instanceof ProviderError) {
+      console.error(`[${activeProvider()}] ${err.message}`);
+      if (err.status === 429) return fail(503, "UPSTREAM", "The free AI service is busy or has used today's quota. Please try again later.");
+      return fail(502, "UPSTREAM", "The assistant is unavailable right now.");
+    }
+    if (err instanceof DOMException && err.name === "TimeoutError") return fail(504, "UPSTREAM", "The assistant took too long. Please try again.");
     if (err instanceof Anthropic.RateLimitError) return fail(503, "UPSTREAM", "The assistant is busy. Please try again in a moment.");
     if (err instanceof Anthropic.AuthenticationError) {
       console.error("[anthropic] authentication failed: check ANTHROPIC_API_KEY");
@@ -286,7 +388,15 @@ export function POST(request: Request) {
   return handle(request);
 }
 
-/** Health check: is the key set, which model, and which limits apply (no secrets). */
+/** Health check: is a key set, which provider and model, and which limits apply (no secrets). */
 export function GET() {
-  return json({ ok: true, configured: !!process.env.ANTHROPIC_API_KEY, model: MODEL, dailyLimits: dailyLimits(), sharedLimits: counter().shared });
+  const provider = activeProvider();
+  return json({
+    ok: true,
+    configured: providerReady(),
+    provider,
+    model: provider ? modelFor(provider) : null,
+    dailyLimits: dailyLimits(),
+    sharedLimits: counter().shared,
+  });
 }

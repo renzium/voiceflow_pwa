@@ -1,16 +1,17 @@
 # VoiceFlow (web app)
 
-**A hands-free list assistant that installs to your phone or computer like a native app. Talk or type, and Claude keeps your list.**
+**A hands-free list assistant that installs to your phone or computer like a native app. Talk or type, and an AI model keeps your list.**
 
-This is the installable web (PWA) version of [VoiceFlow](https://github.com/renzium/voiceflow), the React Native app. It shares the same state machine and API contract, and runs on Vercel with a serverless function in front of Claude.
+This is the installable web (PWA) version of [VoiceFlow](https://github.com/renzium/voiceflow), the React Native app. It shares the same state machine and API contract, and runs on Vercel with a serverless function in front of the AI model: Groq or Google Gemini on their free tiers, or Claude.
 
-Say *"add eggs, bread and coffee"*, *"take the bread off"* or *"what's on my list?"*. The browser turns your speech into text, Claude works out what you meant and returns structured list changes, and the reply is spoken back.
+Say *"add eggs, bread and coffee"*, *"take the bread off"* or *"what's on my list?"*. The browser turns your speech into text, the model works out what you meant and returns structured list changes, and the reply is spoken back.
 
 ## Highlights
 
 - **Installable:** works offline for the app shell (service worker via `vite-plugin-pwa`). There's an Install button on Chrome, Edge and Android, and Add to Home Screen steps on iPhone.
 - **Voice in and out:** the Web Speech API for listening (Chrome, Edge, Safari) and `speechSynthesis` for replies. Every browser also gets a text box.
-- **Structured AI output:** Claude answers against a strict schema (`reply`, `type`, `operations[]`), so the app never parses free text to change the list.
+- **Structured AI output:** the model answers in a strict shape (`reply`, `type`, `operations[]`), checked with Zod before anything changes. Claude enforces it with structured outputs; the free models are validated and fall back politely if they stray.
+- **Swappable model:** one environment variable picks Groq, Gemini or Claude.
 - **Clarification flow:** when a request is ambiguous ("remove it"), the assistant asks instead of guessing.
 - **Typed state machine:** the voice loop (`Idle → Listening → Thinking → Speaking`) is a pure, unit-tested reducer.
 - **The key stays on the server:** the browser only calls `/api/converse`. The function validates input with Zod, caps the payload size and rate-limits each address.
@@ -18,7 +19,7 @@ Say *"add eggs, bread and coffee"*, *"take the bread off"* or *"what's on my lis
 ## How it fits together
 
 ```
-Browser (React + Vite PWA)                 Vercel function                 Claude API
+Browser (React + Vite PWA)                 Vercel function             Groq · Gemini · Claude
  speech → useVoiceFlow + voiceReducer ──►  api/converse.ts  ──────────►  structured output
           ◄── reply + list operations ──   Zod · rate limit · key
 ```
@@ -27,14 +28,14 @@ Browser (React + Vite PWA)                 Vercel function                 Claud
 | --- | --- |
 | `src/` | The React app: UI, speech, install prompt |
 | `src/shared/` | State machine, API contract and client, shared with the native app |
-| `api/converse.ts` | The serverless function that calls Claude |
-| `tests/` | API tests (validation, rate limit, Claude client with a fake) |
+| `api/converse.ts` | The serverless function that calls the AI model |
+| `tests/` | API tests (validation, limits, providers with fakes) |
 
 ## Run it locally
 
 ```bash
 npm install
-cp .env.example .env.local     # then paste your Anthropic API key into .env.local
+cp .env.example .env.local     # then paste a free Groq (or Gemini) key into .env.local
 npm run dev                    # http://localhost:5173
 ```
 
@@ -47,9 +48,12 @@ npm run build     # type-check and production build
 
 ## Deploy to Vercel
 
-1. In Vercel, **Add New → Project** and import this repository. Vercel detects Vite; keep the defaults.
-2. Open **Settings → Environment Variables** and add `ANTHROPIC_API_KEY` (from [platform.claude.com](https://platform.claude.com) → API keys). Tick Production and Preview, mark it **Sensitive**, then redeploy.
-3. Open `https://<your-project>.vercel.app/api/converse`. `"configured": true` means the key is in place; the page also shows the model and limits in use.
+1. Get a free key: **Groq** at [console.groq.com/keys](https://console.groq.com/keys) (no card), or **Gemini** at [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+2. In Vercel, **Add New → Project** and import this repository. Vercel detects Vite; keep the defaults.
+3. Open **Settings → Environment Variables** and add `GROQ_API_KEY` (or `GEMINI_API_KEY`). Mark it **Sensitive**, then redeploy.
+4. Open `https://<your-project>.vercel.app/api/converse`. `"configured": true` means the key is in place; it also shows the provider, model and limits.
+
+To use Claude instead, set `ANTHROPIC_API_KEY` (and `AI_PROVIDER=claude` if other keys are set).
 
 ### Keeping costs down
 
@@ -57,13 +61,16 @@ npm run build     # type-check and production build
 | --- | --- | --- |
 | `DAILY_LIMIT_PER_USER` | `30` | Requests one person (address) can make per day |
 | `DAILY_LIMIT_TOTAL` | `300` | Requests the whole site can make per day |
-| `CLAUDE_MODEL` | `claude-haiku-5-5` | The cheapest current model, plenty for a list assistant |
+| `AI_MODEL` | Groq `qwen/qwen3.8-27b`, Gemini `gemini-flash-latest` | Free models change often; pick one from your console's model list |
+| `CLAUDE_MODEL` | `claude-haiku-5-5` | Used only with Claude |
 | *(built in)* | 10 a minute | Burst limit per address |
 
 - **Share the daily counts across servers (recommended):** in Vercel, open **Storage → Create → Upstash Redis** (free plan) and connect it to the project. It adds `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_*`), which the function picks up. Without it, each server instance counts separately, so the real daily totals can be a little higher.
-- **Hard cap:** in the [Claude Console](https://platform.claude.com), give this app its own workspace and set a monthly spend limit on it. Requests stop when it's reached, whatever the code does.
+- **Free tiers cost nothing:** when a free quota runs out, requests fail with a friendly "try again later"; nothing is charged.
+- **With Claude:** in the [Claude Console](https://platform.claude.com), give this app its own workspace and set a monthly spend limit on it.
+- **Privacy:** check each provider's terms. Free tiers may use what users say to improve their models, so don't put anything private in the list.
 - Addresses are hashed before they're counted.
 
 ## Built with
 
-React 19, TypeScript, Vite, Tailwind CSS, vite-plugin-pwa, Zod and the Anthropic TypeScript SDK. Built with Claude Code; I planned, reviewed and tested the changes.
+React 19, TypeScript, Vite, Tailwind CSS, vite-plugin-pwa, Zod, the Anthropic TypeScript SDK and the OpenAI-style chat API (Groq, Gemini). Built with Claude Code; I planned, reviewed and tested the changes.

@@ -37,10 +37,10 @@ function apiRoutes(): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-  // Make ANTHROPIC_API_KEY from .env.local visible to the API route in dev (never to the browser:
-  // only VITE_-prefixed variables reach client code).
+  // Make the server settings in .env.local (API keys, AI_PROVIDER, limits) visible to the API route
+  // in dev. They never reach the browser: only VITE_-prefixed variables go into client code.
   const env = loadEnv(mode, process.cwd(), "");
-  if (env.ANTHROPIC_API_KEY) process.env.ANTHROPIC_API_KEY ??= env.ANTHROPIC_API_KEY;
+  for (const [k, v] of Object.entries(env)) if (!k.startsWith("VITE_") && v) process.env[k] ??= v;
 
   return {
     plugins: [

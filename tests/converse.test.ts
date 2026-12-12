@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type Anthropic from "@anthropic-ai/sdk";
-import { ClaudeAssistant, MODEL, buildMessages, checkDailyLimits, handle } from "../api/converse.ts";
+import { ClaudeAssistant, MODEL, OpenAICompatAssistant, ProviderError, activeProvider, buildMessages, checkDailyLimits, handle, modelFor, parseReply } from "../api/converse.ts";
 
 test("buildMessages drops leading assistant turns and appends the current turn", () => {
   const msgs = buildMessages({
@@ -108,4 +108,57 @@ test("rejected requests don't use up the daily limit", async () => {
   assert.equal(bad.status, 400);
   const good = await handle(post({ history: [], utterance: "add tea", list: [] }, "10.0.0.9"), fake, { perUser: 1, total: 1 }, store);
   assert.equal(good.status, 200);
+});
+
+test("the provider follows whichever key is set", () => {
+  assert.equal(activeProvider({}), null);
+  assert.equal(activeProvider({ GROQ_API_KEY: "x" }), "groq");
+  assert.equal(activeProvider({ GEMINI_API_KEY: "x" }), "gemini");
+  assert.equal(activeProvider({ ANTHROPIC_API_KEY: "x" }), "claude");
+  assert.equal(activeProvider({ GROQ_API_KEY: "x", GEMINI_API_KEY: "y", AI_PROVIDER: "gemini" }), "gemini");
+  assert.equal(modelFor("groq", { AI_MODEL: "some/model" }), "some/model");
+});
+
+test("parseReply skips thinking and checks the shape", () => {
+  const ok = parseReply('<think>they want milk</think>\n{"type":"answer","reply":"Added milk.","operations":[{"action":"add","item":"milk"}]}');
+  assert.deepEqual(ok, { type: "answer", reply: "Added milk.", operations: [{ action: "add", item: "milk" }] });
+  assert.equal(parseReply("Sure! I added milk."), null);
+  assert.equal(parseReply('{"type":"shout","reply":"x","operations":[]}'), null);
+});
+
+function fakeFetch(status: number, content: string) {
+  const seen: any[] = [];
+  const f = (async (url: string, init: RequestInit) => {
+    seen.push({ url, body: JSON.parse(String(init.body)), auth: (init.headers as Record<string, string>).authorization });
+    return new Response(status === 200 ? JSON.stringify({ choices: [{ message: { content } }] }) : content, { status });
+  }) as unknown as typeof fetch;
+  return { f, seen };
+}
+
+test("Groq/Gemini assistant sends the list and returns the parsed reply", async () => {
+  const { f, seen } = fakeFetch(200, '{"type":"answer","reply":"Added eggs.","operations":[{"action":"add","item":"eggs"}]}');
+  const a = new OpenAICompatAssistant("https://api.example.com/v1", "key123", "test-model", f);
+  const res = await a.converse({ history: [], utterance: "add eggs", list: ["milk"] });
+  assert.equal(res.reply, "Added eggs.");
+  assert.equal(seen[0].url, "https://api.example.com/v1/chat/completions");
+  assert.equal(seen[0].auth, "Bearer key123");
+  assert.equal(seen[0].body.model, "test-model");
+  assert.equal(seen[0].body.response_format.type, "json_object");
+  assert.match(seen[0].body.messages.at(-1).content, /- milk/);
+});
+
+test("an unreadable reply becomes a polite fallback", async () => {
+  const { f } = fakeFetch(200, "I am not JSON");
+  const res = await new OpenAICompatAssistant("https://x/v1", "k", "m", f).converse({ history: [], utterance: "hi", list: [] });
+  assert.deepEqual(res.operations, []);
+  assert.match(res.reply, /Sorry/);
+});
+
+test("a used-up free quota is reported clearly", async () => {
+  const { f } = fakeFetch(429, "rate limit");
+  const make = () => new OpenAICompatAssistant("https://x/v1", "k", "m", f);
+  const res = await handle(post({ history: [], utterance: "add tea", list: [] }, "10.0.0.20"), make, { perUser: 9, total: 9 }, memoryStore());
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error.message, /quota/);
+  assert.ok(new ProviderError(429, "x") instanceof Error);
 });
